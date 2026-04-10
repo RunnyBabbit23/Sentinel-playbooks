@@ -1,0 +1,649 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "title": "MITRE ATT&CK Sentinel Playbook",
+    "description": "Automated incident response playbook mapped to MITRE ATT&CK tactics. Triages Sentinel incidents by tactic and executes tactic-specific response actions.",
+    "author": "Chuck",
+    "version": "1.0.0",
+    "lastUpdated": "2025-01-01"
+  },
+  "parameters": {
+    "PlaybookName": {
+      "type": "string",
+      "defaultValue": "MITRE-ATTCK-Response-Playbook",
+      "metadata": { "description": "Name of the Logic App playbook." }
+    },
+    "Location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": { "description": "Azure region for deployment." }
+    },
+    "SentinelWorkspaceName": {
+      "type": "string",
+      "metadata": { "description": "Name of your Microsoft Sentinel Log Analytics Workspace." }
+    },
+    "SentinelWorkspaceId": {
+      "type": "string",
+      "metadata": { "description": "Resource ID of your Sentinel Log Analytics Workspace." }
+    },
+    "SentinelResourceGroup": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().name]",
+      "metadata": { "description": "Resource group of the Sentinel workspace." }
+    },
+    "SentinelSubscriptionId": {
+      "type": "string",
+      "defaultValue": "[subscription().subscriptionId]",
+      "metadata": { "description": "Subscription ID for the Sentinel workspace." }
+    },
+    "NotificationEmail": {
+      "type": "string",
+      "metadata": { "description": "Email address for high-severity incident notifications." }
+    },
+    "TeamsWebhookUrl": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": { "description": "(Optional) Microsoft Teams webhook URL for incident alerts." }
+    }
+  },
+  "variables": {
+    "AzureSentinelConnectionName": "[concat('azuresentinel-', parameters('PlaybookName'))]",
+    "Office365ConnectionName": "[concat('office365-', parameters('PlaybookName'))]",
+    "TeamsConnectionName": "[concat('teams-', parameters('PlaybookName'))]",
+    "AzureMonitorLogsConnectionName": "[concat('azuremonitorlogs-', parameters('PlaybookName'))]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Web/connections",
+      "apiVersion": "2016-06-01",
+      "name": "[variables('AzureSentinelConnectionName')]",
+      "location": "[parameters('Location')]",
+      "kind": "V1",
+      "properties": {
+        "displayName": "[variables('AzureSentinelConnectionName')]",
+        "parameterValueType": "Alternative",
+        "api": {
+          "id": "[concat('/subscriptions/', subscription().subscriptionId, '/providers/Microsoft.Web/locations/', parameters('Location'), '/managedApis/azuresentinel')]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Web/connections",
+      "apiVersion": "2016-06-01",
+      "name": "[variables('Office365ConnectionName')]",
+      "location": "[parameters('Location')]",
+      "properties": {
+        "displayName": "[variables('Office365ConnectionName')]",
+        "api": {
+          "id": "[concat('/subscriptions/', subscription().subscriptionId, '/providers/Microsoft.Web/locations/', parameters('Location'), '/managedApis/office365')]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Web/connections",
+      "apiVersion": "2016-06-01",
+      "name": "[variables('AzureMonitorLogsConnectionName')]",
+      "location": "[parameters('Location')]",
+      "properties": {
+        "displayName": "[variables('AzureMonitorLogsConnectionName')]",
+        "api": {
+          "id": "[concat('/subscriptions/', subscription().subscriptionId, '/providers/Microsoft.Web/locations/', parameters('Location'), '/managedApis/azuremonitorlogs')]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Logic/workflows",
+      "apiVersion": "2017-07-01",
+      "name": "[parameters('PlaybookName')]",
+      "location": "[parameters('Location')]",
+      "tags": {
+        "hidden-SentinelTemplateName": "MITRE-ATTCK-Response-Playbook",
+        "hidden-SentinelTemplateVersion": "1.0",
+        "Purpose": "MITRE ATT&CK Incident Response"
+      },
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Web/connections', variables('AzureSentinelConnectionName'))]",
+        "[resourceId('Microsoft.Web/connections', variables('Office365ConnectionName'))]",
+        "[resourceId('Microsoft.Web/connections', variables('AzureMonitorLogsConnectionName'))]"
+      ],
+      "properties": {
+        "state": "Enabled",
+        "definition": {
+          "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "$connections": {
+              "defaultValue": {},
+              "type": "Object"
+            }
+          },
+          "triggers": {
+            "Microsoft_Sentinel_incident": {
+              "type": "ApiConnectionWebhook",
+              "inputs": {
+                "body": {
+                  "callback_url": "@{listCallbackUrl()}"
+                },
+                "host": {
+                  "connection": {
+                    "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                  }
+                },
+                "path": "/incident-creation"
+              }
+            }
+          },
+          "actions": {
+            "Initialize_MITRE_Tactic": {
+              "type": "InitializeVariable",
+              "inputs": {
+                "variables": [
+                  {
+                    "name": "MitreTactic",
+                    "type": "string",
+                    "value": "@{if(greater(length(triggerBody()?['object']?['properties']?['additionalData']?['tactics']), 0), first(triggerBody()?['object']?['properties']?['additionalData']?['tactics']), 'Unknown')}"
+                  }
+                ]
+              },
+              "runAfter": {}
+            },
+            "Initialize_IncidentSeverity": {
+              "type": "InitializeVariable",
+              "inputs": {
+                "variables": [
+                  {
+                    "name": "IncidentSeverity",
+                    "type": "string",
+                    "value": "@{triggerBody()?['object']?['properties']?['severity']}"
+                  }
+                ]
+              },
+              "runAfter": {
+                "Initialize_MITRE_Tactic": ["Succeeded"]
+              }
+            },
+            "Initialize_IncidentUrl": {
+              "type": "InitializeVariable",
+              "inputs": {
+                "variables": [
+                  {
+                    "name": "IncidentUrl",
+                    "type": "string",
+                    "value": "@{triggerBody()?['object']?['properties']?['incidentUrl']}"
+                  }
+                ]
+              },
+              "runAfter": {
+                "Initialize_IncidentSeverity": ["Succeeded"]
+              }
+            },
+            "Get_Incident_Entities": {
+              "type": "ApiConnection",
+              "inputs": {
+                "body": "@triggerBody()?['object']?['id']",
+                "host": {
+                  "connection": {
+                    "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                  }
+                },
+                "method": "post",
+                "path": "/Incidents/Entities"
+              },
+              "runAfter": {
+                "Initialize_IncidentUrl": ["Succeeded"]
+              }
+            },
+            "Add_Tactic_Tag_to_Incident": {
+              "type": "ApiConnection",
+              "inputs": {
+                "body": {
+                  "incidentArmId": "@triggerBody()?['object']?['id']",
+                  "tagsToAdd": {
+                    "TagsToAdd": [
+                      {
+                        "Tag": "@{concat('MITRE:', variables('MitreTactic'))}"
+                      },
+                      {
+                        "Tag": "AutoTriaged"
+                      }
+                    ]
+                  }
+                },
+                "host": {
+                  "connection": {
+                    "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                  }
+                },
+                "method": "post",
+                "path": "/Incidents/AddTags"
+              },
+              "runAfter": {
+                "Get_Incident_Entities": ["Succeeded"]
+              }
+            },
+            "Route_by_MITRE_Tactic": {
+              "type": "Switch",
+              "expression": "@variables('MitreTactic')",
+              "cases": {
+                "InitialAccess": {
+                  "case": "InitialAccess",
+                  "actions": {
+                    "InitialAccess_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## 🎯 MITRE Tactic: Initial Access\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **Review sign-in logs** for affected accounts in AAD (Entra ID)\n2. **Check for phishing indicators** — review email headers, sender domain reputation\n3. **Validate MFA status** on all affected accounts\n4. **Check for impossible travel** or unfamiliar location sign-ins\n5. **Review conditional access policies** — was policy bypassed?\n6. **Scan for exposed public-facing services** (T1190) using Defender for Cloud\n7. **Check VPN/RDP access logs** for brute force or credential stuffing patterns\n\n### Relevant Techniques (T1xxx):\n- T1078 Valid Accounts | T1190 Exploit Public-Facing App\n- T1133 External Remote Services | T1566 Phishing\n- T1195 Supply Chain Compromise\n\n### Containment Actions:\n- Disable compromised account if confirmed\n- Block source IPs in NSG/Azure Firewall\n- Revoke active sessions via Entra ID\n\n*Auto-tagged: MITRE:InitialAccess*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "Execution": {
+                  "case": "Execution",
+                  "actions": {
+                    "Execution_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## ⚙️ MITRE Tactic: Execution\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **Review process creation events** — DeviceProcessEvents in Defender/Sentinel\n2. **Check PowerShell/WMI/cmd execution** for encoded commands or LOLBins\n3. **Correlate with parent process** — is explorer.exe or Office spawning unusual children?\n4. **Review script block logging** events (Event ID 4104)\n5. **Check scheduled tasks** created around the same timeframe\n6. **Validate against software inventory** — is this binary expected on this host?\n7. **Isolate host** via CrowdStrike Falcon RTR if malicious execution confirmed\n\n### Relevant Techniques (T1xxx):\n- T1059 Command and Scripting Interpreter | T1047 WMI\n- T1053 Scheduled Task/Job | T1204 User Execution\n- T1106 Native API | T1569 System Services\n\n### Containment Actions:\n- CrowdStrike: Contain host via RTR\n- Collect forensic triage package before containment\n- Hash IOC to custom detection rule\n\n*Auto-tagged: MITRE:Execution*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "Persistence": {
+                  "case": "Persistence",
+                  "actions": {
+                    "Persistence_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## 🔒 MITRE Tactic: Persistence\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **Registry run keys** — check HKLM/HKCU Run and RunOnce keys\n2. **Scheduled tasks** — review schtasks.exe activity or direct task XML creation\n3. **Services** — look for new or modified service installations (Event ID 7045)\n4. **Account creation** — check for new local admin or service accounts (Event ID 4720)\n5. **Startup folder modifications** — per-user and all-users\n6. **WMI subscriptions** — often used for fileless persistence\n7. **Review CrowdStrike Spotlight** for persistence-related CVE exploitation\n\n### Relevant Techniques (T1xxx):\n- T1547 Boot/Logon Autostart | T1053 Scheduled Task\n- T1543 Create/Modify System Process | T1136 Create Account\n- T1505 Server Software Component | T1098 Account Manipulation\n\n### Containment Actions:\n- Remove persistence mechanism\n- Reset credentials for affected accounts\n- Snapshot VM for forensics before remediation\n\n*Auto-tagged: MITRE:Persistence*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "PrivilegeEscalation": {
+                  "case": "PrivilegeEscalation",
+                  "actions": {
+                    "PrivEsc_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## 🔑 MITRE Tactic: Privilege Escalation\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **Token impersonation/theft** — review Winlogon, LSASS access events\n2. **UAC bypass indicators** — check for fodhelper, eventvwr, and similar LOLBin chains\n3. **Kerberoasting** — review 4769 events for RC4 encryption type requests\n4. **Sudo/sudo abuse** (Linux VMs) — review /var/log/auth.log\n5. **Review role assignments** in Azure RBAC — unauthorized Owner/Contributor additions\n6. **Check for LSASS dump** attempts — Defender for Endpoint/CrowdStrike alerts\n7. **Azure: Review PIM activation logs** in Entra ID\n\n### Relevant Techniques (T1xxx):\n- T1055 Process Injection | T1068 Exploit for Privilege Escalation\n- T1134 Access Token Manipulation | T1548 Abuse Elevation Control\n- T1078 Valid Accounts | T1611 Escape to Host\n\n### Containment Actions:\n- Revoke elevated session tokens immediately\n- Rotate service principal credentials if Azure privilege escalation\n- Audit and remove unauthorized RBAC assignments\n\n*Auto-tagged: MITRE:PrivilegeEscalation*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "DefenseEvasion": {
+                  "case": "DefenseEvasion",
+                  "actions": {
+                    "DefenseEvasion_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## 🥷 MITRE Tactic: Defense Evasion\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **Log tampering** — check for cleared Security/System event logs (Event ID 1102/104)\n2. **AV/EDR tampering** — Defender disabled, CrowdStrike sensor stop attempts\n3. **Masquerading** — binaries using system process names in non-standard paths\n4. **Obfuscation** — base64/XOR encoded scripts, reflective DLL loading\n5. **Process hollowing/injection** — legitimate process with unusual network connections\n6. **AMSI bypass indicators** — amsi.dll patching patterns\n7. **Timestomping** — file timestamps inconsistent with creation context\n\n### Relevant Techniques (T1xxx):\n- T1027 Obfuscated Files | T1562 Impair Defenses\n- T1070 Indicator Removal | T1036 Masquerading\n- T1055 Process Injection | T1218 Signed Binary Proxy Execution\n\n### Containment Actions:\n- Re-enable Defender/CrowdStrike if tampered\n- Quarantine host immediately if active evasion detected\n- Preserve log artifacts before further investigation\n\n*Auto-tagged: MITRE:DefenseEvasion*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "CredentialAccess": {
+                  "case": "CredentialAccess",
+                  "actions": {
+                    "CredentialAccess_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## 🗝️ MITRE Tactic: Credential Access\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **LSASS access** — Event ID 10 (Sysmon) or Defender alerts for credential dumping\n2. **DCSync indicators** — review replication permissions and 4662 events on DC\n3. **Password spraying** — look for distributed 4648/4771 failures across accounts\n4. **Kerberoasting** — 4769 events with RC4 (0x17) encryption type\n5. **AS-REP Roasting** — accounts with no pre-auth required (T1558.004)\n6. **Browser credential theft** — unusual access to AppData/Local browser profiles\n7. **Azure: Review MSGraph token requests** from unexpected applications\n\n### Relevant Techniques (T1xxx):\n- T1003 OS Credential Dumping | T1110 Brute Force\n- T1558 Steal/Forge Kerberos Tickets | T1555 Credentials from Password Stores\n- T1528 Steal App Access Token | T1539 Steal Web Session Cookie\n\n### Containment Actions:\n- ⚠️ RESET ALL DOMAIN ADMIN PASSWORDS IMMEDIATELY if DCSync confirmed\n- Rotate krbtgt password twice (Golden Ticket invalidation)\n- Revoke all active sessions for affected accounts in Entra ID\n- Enable MFA breakglass review\n\n*Auto-tagged: MITRE:CredentialAccess*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "Discovery": {
+                  "case": "Discovery",
+                  "actions": {
+                    "Discovery_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## 🔭 MITRE Tactic: Discovery\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **Network scanning** — review unusual ICMP/port scan patterns in NSG flow logs\n2. **AD enumeration** — BloodHound/SharpHound activity (ldap queries, net commands)\n3. **Azure resource enumeration** — ARM API calls from unusual service principals\n4. **Cloud metadata abuse** — requests to 169.254.169.254 from unexpected processes\n5. **File/directory enumeration** — review DeviceFileEvents for mass reads\n6. **Account/group enumeration** — net user, net group, Get-ADUser execution\n7. **Security tool discovery** — queries for AV/EDR processes or registry keys\n\n### Relevant Techniques (T1xxx):\n- T1046 Network Service Scanning | T1087 Account Discovery\n- T1082 System Information Discovery | T1083 File and Directory Discovery\n- T1069 Permission Groups Discovery | T1526 Cloud Service Discovery\n\n### Containment Actions:\n- Block scanning source IP at Azure Firewall/NSG if external\n- Isolate host if internal pivot-based discovery detected\n- Review and restrict overly permissive RBAC/service principal scopes\n\n*Auto-tagged: MITRE:Discovery*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "LateralMovement": {
+                  "case": "LateralMovement",
+                  "actions": {
+                    "LateralMovement_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## ➡️ MITRE Tactic: Lateral Movement\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **Pass-the-Hash/Pass-the-Ticket** — review 4624 Type 3 logins with NTLM\n2. **RDP lateral movement** — 4648 logon events from unusual source hosts\n3. **SMB/admin share access** — IPC$, C$ access from non-admin workstations\n4. **WMI/PsExec remote execution** — review parent process chains on target hosts\n5. **Azure VM-to-VM lateral** — review NSG flow logs between spokes for unexpected east-west\n6. **Service account abuse** — service accounts logging on interactively across systems\n7. **VNet peering exploitation** — review traffic crossing spoke boundaries unexpectedly\n\n### Relevant Techniques (T1xxx):\n- T1021 Remote Services | T1550 Use Alternate Auth Material\n- T1080 Taint Shared Content | T1534 Internal Spearphishing\n- T1563 Remote Service Session Hijacking\n\n### Containment Actions:\n- ⚠️ Segment affected hosts — apply NSG deny rules immediately\n- Disable compromised service accounts\n- Review VNet peering and hub firewall rules for east-west gaps\n\n*Auto-tagged: MITRE:LateralMovement*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "Collection": {
+                  "case": "Collection",
+                  "actions": {
+                    "Collection_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id"]",
+                          "message": "## 📦 MITRE Tactic: Collection\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **Mass file access** — review DeviceFileEvents for bulk reads of sensitive file types (.docx, .pdf, .xlsx, .kdbx)\n2. **Email collection** — review Exchange/M365 mailbox export or forwarding rule creation\n3. **Clipboard capture** — unusual process access to clipboard APIs\n4. **Screenshot/keylogging** — review CrowdStrike Spotlight alerts and Defender behavioral\n5. **Data staged in temp directories** — large archives created in %TEMP% or unusual paths\n6. **Cloud storage access** — bulk downloads from SharePoint, OneDrive, or Azure Blob\n7. **Screen capture via RDP** — review RDP session recordings if available\n\n### Relevant Techniques (T1xxx):\n- T1560 Archive Collected Data | T1114 Email Collection\n- T1074 Data Staged | T1213 Data from Information Repositories\n- T1530 Data from Cloud Storage | T1056 Input Capture\n\n### Containment Actions:\n- Block outbound to staging destinations\n- Disable mailbox export permissions if email collection confirmed\n- Review and restrict SharePoint/OneDrive sharing settings\n\n*Auto-tagged: MITRE:Collection*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "CommandAndControl": {
+                  "case": "CommandAndControl",
+                  "actions": {
+                    "C2_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## 📡 MITRE Tactic: Command and Control\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **Beacon pattern analysis** — look for periodic outbound connections (jitter < 30s) in NetFlow/NSG logs\n2. **DNS C2** — high-frequency DNS queries to uncommon TLDs or DGA-pattern domains\n3. **HTTPS C2** — review certificate details on outbound TLS — self-signed or expired certs to cloud IPs\n4. **Known C2 frameworks** — Cobalt Strike (port 443/80 to malleable C2), Sliver, Brute Ratel signatures\n5. **Protocol tunneling** — DNS/ICMP/HTTP tunneling via dnscat2, iodine, or similar tools\n6. **Proxy/domain fronting** — CDN-fronted C2 masquerading as legitimate cloud traffic\n7. **Azure: Review outbound from unexpected VMs** — especially in isolated spoke VNets\n\n### Relevant Techniques (T1xxx):\n- T1071 App Layer Protocol | T1095 Non-App Layer Protocol\n- T1572 Protocol Tunneling | T1090 Proxy\n- T1568 Dynamic Resolution | T1102 Web Service (C2 via legitimate services)\n\n### Containment Actions:\n- Block identified C2 IPs/domains at Azure Firewall — add to threat intel feed\n- Isolate affected host via CrowdStrike RTR network containment\n- Enable full packet capture on affected subnet if available\n\n*Auto-tagged: MITRE:CommandAndControl*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "Exfiltration": {
+                  "case": "Exfiltration",
+                  "actions": {
+                    "Exfiltration_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## 🚨 MITRE Tactic: Exfiltration\n\n⚠️ **CRITICAL — POTENTIAL DATA BREACH — ESCALATE IMMEDIATELY**\n\n### Recommended Investigation Steps:\n1. **Quantify data volume** — review NetFlow/NSG logs for unusual outbound data transfer (MB/GB scale)\n2. **Identify destination** — external IP, cloud storage (S3, Azure Blob, GDrive, Mega, Dropbox)\n3. **Identify source host and user** — correlate with asset risk tier\n4. **Check for compression/encryption** — 7zip, WinRAR execution before exfil window\n5. **DNS exfiltration** — high-entropy subdomains, TXT record queries with encoded data\n6. **Scheduled exfil** — review task scheduler and cron jobs on Linux VMs\n7. **DLP alerts** — cross-correlate with M365 Purview or Defender DLP alerts\n\n### Relevant Techniques (T1xxx):\n- T1041 Exfil Over C2 Channel | T1048 Exfil Over Alt Protocol\n- T1567 Exfil to Cloud Storage | T1020 Automated Exfiltration\n- T1030 Data Transfer Size Limits | T1029 Scheduled Transfer\n\n### Containment Actions (IMMEDIATE):\n- 🔴 Block all outbound from affected host NOW at NSG/Azure Firewall\n- 🔴 Engage Incident Response / legal hold procedures\n- 🔴 Notify CISO and legal team\n- 🔴 Preserve all logs — set retention hold in Sentinel workspace\n- Revoke all credentials for affected user/service account\n\n*Auto-tagged: MITRE:Exfiltration*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "Impact": {
+                  "case": "Impact",
+                  "actions": {
+                    "Impact_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## 💥 MITRE Tactic: Impact\n\n⚠️ **CRITICAL — POTENTIAL DESTRUCTIVE ACTION IN PROGRESS**\n\n### Recommended Investigation Steps:\n1. **Ransomware indicators** — mass file encryption events, ransom note creation (.txt/.html)\n2. **Data destruction** — vssadmin delete shadows, wbadmin delete, format commands\n3. **Service/system disruption** — services stopped, VMs deallocated, Azure resources deleted\n4. **Defacement** — web server files modified (IIS/Apache logs)\n5. **Resource hijacking** — unexpected compute spike (crypto mining), review Azure cost anomalies\n6. **Wiper malware** — MBR/VBR overwrite patterns, disk wiping utilities\n7. **Azure: Review Activity Log** for unexpected resource deletions or policy changes\n\n### Relevant Techniques (T1xxx):\n- T1486 Data Encrypted for Impact | T1490 Inhibit System Recovery\n- T1485 Data Destruction | T1489 Service Stop\n- T1496 Resource Hijacking | T1498 Network DoS\n\n### Containment Actions (IMMEDIATE):\n- 🔴 ISOLATE ALL AFFECTED HOSTS IMMEDIATELY\n- 🔴 Take Azure snapshots of all unaffected VMs NOW\n- 🔴 Invoke Business Continuity / DR plan\n- 🔴 Notify leadership and initiate crisis communication\n- Review and lock Azure subscription to prevent further resource deletion\n\n*Auto-tagged: MITRE:Impact*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "Reconnaissance": {
+                  "case": "Reconnaissance",
+                  "actions": {
+                    "Recon_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## 🕵️ MITRE Tactic: Reconnaissance\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **External scanning** — review Azure Firewall/NSG deny logs for inbound port scanning\n2. **OSINT activity** — check for LinkedIn scraping, job posting enumeration, public code repo scanning\n3. **DNS/WHOIS enumeration** — review DNS query logs for subdomain brute forcing\n4. **Shodan/Censys exposure** — validate external attack surface for exposed assets\n5. **Spearphishing research** — look for targeted credential harvesting pages mimicking your brand\n6. **Social engineering precursors** — unusual contact form submissions or support ticket patterns\n\n### Relevant Techniques (T1xxx):\n- T1595 Active Scanning | T1592 Gather Victim Host Info\n- T1589 Gather Victim Identity Info | T1590 Gather Victim Network Info\n- T1593 Search Open Websites/Domains | T1596 Search Open Technical Databases\n\n### Containment Actions:\n- Block scanning IPs at perimeter\n- Review and reduce external attack surface in Defender for Cloud\n- Validate no sensitive data exposed in public repositories\n\n*Auto-tagged: MITRE:Reconnaissance*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                },
+                "ResourceDevelopment": {
+                  "case": "ResourceDevelopment",
+                  "actions": {
+                    "ResourceDev_Comment": {
+                      "type": "ApiConnection",
+                      "inputs": {
+                        "body": {
+                          "incidentArmId": "@triggerBody()?['object']?['id']",
+                          "message": "## 🏗️ MITRE Tactic: Resource Development\n\n**Automated Response Actions Initiated**\n\n### Recommended Investigation Steps:\n1. **Rogue Azure resources** — review Activity Log for unexpected subscription-level resource creation\n2. **Phishing infrastructure** — new domains registered mimicking your brand (typosquatting)\n3. **Compromised account as staging** — review AAD for new app registrations or service principals\n4. **Malware staging** — review DNS for hits to known paste sites, GitHub raw, or file sharing services\n5. **Tool staging on compromised host** — large downloads to unusual directories\n6. **Certificate acquisition** — Let's Encrypt certs issued for lookalike domains\n\n### Relevant Techniques (T1xxx):\n- T1583 Acquire Infrastructure | T1584 Compromise Infrastructure\n- T1585 Establish Accounts | T1588 Obtain Capabilities\n- T1587 Develop Capabilities\n\n### Containment Actions:\n- Request takedown of identified phishing/lookalike domains\n- Remove unauthorized app registrations from Entra ID\n- Block known staging domains at DNS/Azure Firewall\n\n*Auto-tagged: MITRE:ResourceDevelopment*"
+                        },
+                        "host": {
+                          "connection": {
+                            "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                          }
+                        },
+                        "method": "post",
+                        "path": "/Incidents/Comment"
+                      }
+                    }
+                  }
+                }
+              },
+              "default": {
+                "actions": {
+                  "Unknown_Tactic_Comment": {
+                    "type": "ApiConnection",
+                    "inputs": {
+                      "body": {
+                        "incidentArmId": "@triggerBody()?['object']?['id']",
+                        "message": "## ❓ MITRE Tactic: Unclassified / Unknown\n\nThis incident does not have a recognized MITRE ATT&CK tactic assigned, or the tactic could not be parsed.\n\n### Recommended Actions:\n1. Manually review incident details and assign appropriate MITRE tactic\n2. Update the analytics rule to include tactic mapping if missing\n3. Escalate to Tier 2 analyst for manual triage\n4. Review entity details and correlate with threat intel\n\n*Auto-tagged: AutoTriaged*"
+                      },
+                      "host": {
+                        "connection": {
+                          "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                        }
+                      },
+                      "method": "post",
+                      "path": "/Incidents/Comment"
+                    }
+                  }
+                }
+              },
+              "runAfter": {
+                "Add_Tactic_Tag_to_Incident": ["Succeeded"]
+              }
+            },
+            "Check_High_Severity_for_Email": {
+              "type": "If",
+              "expression": {
+                "or": [
+                  {
+                    "equals": ["@variables('IncidentSeverity')", "High"]
+                  },
+                  {
+                    "equals": ["@variables('IncidentSeverity')", "Critical"]
+                  }
+                ]
+              },
+              "actions": {
+                "Send_High_Severity_Email": {
+                  "type": "ApiConnection",
+                  "inputs": {
+                    "body": {
+                      "Body": "<p><strong>Microsoft Sentinel - High/Critical Incident Alert</strong></p><p><strong>Incident:</strong> @{triggerBody()?['object']?['properties']?['title']}</p><p><strong>Severity:</strong> @{variables('IncidentSeverity')}</p><p><strong>MITRE Tactic:</strong> @{variables('MitreTactic')}</p><p><strong>Incident Number:</strong> @{triggerBody()?['object']?['properties']?['incidentNumber']}</p><p><strong>Created:</strong> @{triggerBody()?['object']?['properties']?['createdTimeUtc']}</p><p><strong>View Incident:</strong> <a href=\"@{variables('IncidentUrl')}\">Open in Sentinel</a></p><p>This incident has been auto-triaged and tagged with MITRE tactic context. Please review and take appropriate action.</p>",
+                      "Subject": "[SENTINEL ALERT] @{variables('IncidentSeverity')} | @{variables('MitreTactic')} | @{triggerBody()?['object']?['properties']?['title']}",
+                      "To": "[parameters('NotificationEmail')]"
+                    },
+                    "host": {
+                      "connection": {
+                        "name": "@parameters('$connections')['office365']['connectionId']"
+                      }
+                    },
+                    "method": "post",
+                    "path": "/v2/Mail"
+                  }
+                }
+              },
+              "else": {
+                "actions": {}
+              },
+              "runAfter": {
+                "Route_by_MITRE_Tactic": ["Succeeded", "Failed", "Skipped"]
+              }
+            },
+            "Update_Incident_Status_InProgress": {
+              "type": "ApiConnection",
+              "inputs": {
+                "body": {
+                  "incidentArmId": "@triggerBody()?['object']?['id']",
+                  "status": "Active"
+                },
+                "host": {
+                  "connection": {
+                    "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                  }
+                },
+                "method": "put",
+                "path": "/Incidents"
+              },
+              "runAfter": {
+                "Check_High_Severity_for_Email": ["Succeeded", "Skipped"]
+              }
+            }
+          }
+        },
+        "parameters": {
+          "$connections": {
+            "value": {
+              "azuresentinel": {
+                "connectionId": "[resourceId('Microsoft.Web/connections', variables('AzureSentinelConnectionName'))]",
+                "connectionName": "[variables('AzureSentinelConnectionName')]",
+                "id": "[concat('/subscriptions/', subscription().subscriptionId, '/providers/Microsoft.Web/locations/', parameters('Location'), '/managedApis/azuresentinel')]",
+                "connectionProperties": {
+                  "authentication": {
+                    "type": "ManagedServiceIdentity"
+                  }
+                }
+              },
+              "office365": {
+                "connectionId": "[resourceId('Microsoft.Web/connections', variables('Office365ConnectionName'))]",
+                "connectionName": "[variables('Office365ConnectionName')]",
+                "id": "[concat('/subscriptions/', subscription().subscriptionId, '/providers/Microsoft.Web/locations/', parameters('Location'), '/managedApis/office365')]"
+              },
+              "azuremonitorlogs": {
+                "connectionId": "[resourceId('Microsoft.Web/connections', variables('AzureMonitorLogsConnectionName'))]",
+                "connectionName": "[variables('AzureMonitorLogsConnectionName')]",
+                "id": "[concat('/subscriptions/', subscription().subscriptionId, '/providers/Microsoft.Web/locations/', parameters('Location'), '/managedApis/azuremonitorlogs')]"
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "PlaybookResourceId": {
+      "type": "string",
+      "value": "[resourceId('Microsoft.Logic/workflows', parameters('PlaybookName'))]"
+    },
+    "PlaybookPrincipalId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Logic/workflows', parameters('PlaybookName')), '2017-07-01', 'Full').identity.principalId]"
+    }
+  }
+}
